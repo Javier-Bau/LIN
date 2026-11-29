@@ -5,32 +5,30 @@
 #include <linux/interrupt.h>
 #include <linux/jiffies.h>
 #include <linux/timer.h>
-#include <linux/mutex.h>
-
-#define ALL_LEDS_ON 0x7
-#define ALL_LEDS_OFF 0
+#include <linux/spinlock.h>
 
 #define MANUAL_DEBOUNCE
 
 #define NR_GPIO_LEDS  3
+#define ALL_LEDS_OFF  0
+#define GPIO_BUTTON   22
 
-const int led_gpio[NR_GPIO_LEDS] = {25, 27, 4};
-struct timer_list my_timer; /* Structure that describes the kernel timer */
+/* Module parameters */
+static int timer_period_ms = 1000;
+module_param(timer_period_ms, int, 0000);
+MODULE_PARM_DESC(timer_period_ms, "Period of timer.");
 
-/* Array to hold gpio descriptors */
-struct gpio_desc* gpio_descriptors[NR_GPIO_LEDS];
-
-#define GPIO_BUTTON 22
-struct gpio_desc* desc_button = NULL;
+/* LEDs and button GPIOs / IRQ */
+static const int led_gpio[NR_GPIO_LEDS] = {25, 27, 4};
+static struct gpio_desc *gpio_descriptors[NR_GPIO_LEDS];
+static struct gpio_desc *desc_button = NULL;
 static int gpio_button_irqn = -1;
-static int paused = 0; // Por defecto no pausado.
-static int period = 1000;
+
+/* Timer, sequence state and synchronization */
+static struct timer_list my_timer;
+static int paused = 0; /* Por defecto no pausado */
 static unsigned int cur_count = 0;
-
-static DEFINE_MUTEX(mtx);
-
-module_param(period, int, 0000);
-MODULE_PARM_DESC(period, "Period of timer.");
+static DEFINE_SPINLOCK(lock);
 
 /* Set led state to that specified by mask */
 static inline int set_pi_leds(unsigned int mask) {
@@ -43,20 +41,22 @@ static inline int set_pi_leds(unsigned int mask) {
 /* Function invoked when timer expires (fires) */
 static void fire_timer(struct timer_list *timer)
 {
+  unsigned long flags;
 
   pr_info(" Timer fire");
-    set_pi_leds(cur_count);
-    cur_count = (cur_count + 1) % 8;
-	mutex_lock(&mtx);
-    if(!paused) mod_timer(timer, jiffies + period*HZ/1000);
-	mutex_unlock(&mtx);
-    
+  set_pi_leds(cur_count);
+  cur_count = (cur_count + 1) % 8;
+
+  spin_lock_irqsave(&lock, flags);
+  if (!paused) mod_timer(timer, jiffies + timer_period_ms * HZ / 1000);
+  spin_unlock_irqrestore(&lock, flags);
 }
 
 /* Interrupt handler for button **/
 static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
 {
-     struct timer_list *timer;
+  struct timer_list *timer;
+  unsigned long flags;
 #ifdef MANUAL_DEBOUNCE
   static unsigned long last_interrupt = 0;
   unsigned long diff = jiffies - last_interrupt;
@@ -65,14 +65,16 @@ static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
 
   last_interrupt = jiffies;
 #endif
-    
-    pr_info("Handler");
-    timer = (struct timer_list *) dev_id;
-	mutex_lock(&mtx);
-    if((paused = !paused) == 1) del_timer(&my_timer);
-    else mod_timer(timer, jiffies + period*HZ/1000);
-	mutex_unlock(&mtx);
-    return IRQ_HANDLED;
+
+  pr_info("Handler");
+  timer = (struct timer_list *)dev_id;
+
+  spin_lock_irqsave(&lock, flags);
+  if ((paused = !paused) == 1) del_timer(timer);
+  else mod_timer(timer, jiffies + timer_period_ms * HZ / 1000);
+  spin_unlock_irqrestore(&lock, flags);
+
+  return IRQ_HANDLED;
 }
 
 
@@ -135,7 +137,7 @@ static int __init gpioint_init(void)
 
   // Iniciar timer.
   timer_setup(&my_timer, fire_timer, 0);
-  my_timer.expires = jiffies + period*HZ/1000; 
+  my_timer.expires = jiffies + timer_period_ms*HZ/1000; 
   /* Activate the timer for the first time */
   add_timer(&my_timer);
 
