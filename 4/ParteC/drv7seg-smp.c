@@ -170,7 +170,7 @@ display7s_write(struct file *filp, const char *buff, size_t len, loff_t *off)
 		goto unlock;
 	}
 	if(copy_from_user(kbuf, buff, len)) {
-		ret -EINVAL;
+		ret = -EINVAL;
 		goto unlock;
 	}
 	kbuf[len] = '\0';

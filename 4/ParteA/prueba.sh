@@ -1,58 +1,51 @@
 #!/usr/bin/env bash
 PROC_FILE="/proc/modlist"
+WORKERS=8
+ELEMS_POR_WORKER=600
+NUM_CATS=50
 
-info "Prueba SMP (7 escritores + 4 lectores en paralelo)..."
+#Restauramos estado por defecto
+echo "cleanup" > "$PROC_FILE" 2>/dev/null || true
 
-# Lanzamos 1 proceso añadiendo 1 número en el búcle
-(
-    for i in $(seq 1 300); do
-        echo "add $((w * 1000 + i))" > "$PROC_FILE" 2>/dev/null || true
-    done
-) &
-
-# insercciones cada cierto tiempo y otro que vaya eliminando e imprimendo.
-# Lanzamos 1 proceso borrando números constantemente
-(
-    for i in $(seq 1 300); do
-        echo "remove $((r * 1000 + i))" > "$PROC_FILE" 2>/dev/null || true
-    done
-) & 
-
-# Lanzamos 1 proceso haciendo cleanups periódicos en mitad del caos
-(
-    for c in $(seq 1 15); do
-        sleep 0.02
-        echo "cleanup" > "$PROC_FILE" 2>/dev/null || true
-    done
-) &
-
-# Lanzamos 1 lector leyendo continuamente con cat
-for rd in 1 2 3 4; do
+for w in $(seq 1 $WORKERS); do
+    base=$(((w-1)*ELEMS_POR_WORKER))
     (
-        for i in $(seq 1 200); do
-            cat "$PROC_FILE" > /dev/null 2>&1 || true
+        #Productor
+        for i in $(seq 1 $ELEMS_POR_WORKER); do
+            echo "add $((base + i))" > "$PROC_FILE" 2>/dev/null || true
+        done
+        # Consumidor (Borramos solo los elementos pares)
+        for i in $(seq 1 $((ELEMS_POR_WORKER/2))); do
+            echo "remove $((base + i*2))" > "$PROC_FILE" 2>/dev/null || true
         done
     ) &
 done
 
-# Esperar a que terminen todos los subprocesos
+#Metemos cats, aunque no los capturemos, para que veamos que no se rompa el módulo a la vez que tenemos add y delete.
+for w in $(seq 1 $WORKERS); do
+    (
+        for i in $(seq 1 $NUM_CATS); do
+            cat "$PROC_FILE" >/dev/null # Si sale error si se vería
+        done
+    ) &
+done
+
+#Calculamos el resultado que deberíamos esperar(solo impares)
+expected=$(
+    for w in $(seq 1 $WORKERS); do
+        base=$(((w-1)*ELEMS_POR_WORKER))
+        for ((i = 1; i <= ELEMS_POR_WORKER; i += 2)); do
+            echo $((base + i))
+        done
+    done | sort -n
+)
+
 wait
-pass "Todos los procesos concurrentes finalizaron sin bloqueos ni crashes"
 
-# Limpieza final y descarga
-echo "cleanup" > "$PROC_FILE"
-rmmod "$MODULE_NAME" || fail "Error al descargar el módulo con rmmod"
-pass "Módulo descargado limpiamente con rmmod"
+#Resultado ordenado.
+resultado=$(cat "$PROC_FILE" 2>/dev/null | sort -n)
 
-# ---------------------------------------------------------
-# FASE 4: Auditoría de dmesg (buscar Oops, BUG, Warning, Leak)
-# ---------------------------------------------------------
-info "Fase 4: Revisando logs del kernel (dmesg) en busca de errores..."
+echo "$resultado" > resultado.txt
+echo "$expected" > expected.txt
 
-if dmesg | tail -n 100 | grep -Ei "BUG:|Oops:|scheduling while atomic|WARNING:|Call Trace:|slab error"; then
-    fail "¡Se detectaron errores graves del kernel en dmesg!"
-else
-    pass "dmesg completamente limpio (0 errores de concurrencia o memoria)"
-fi
-
-echo -e "\n${GREEN}>>> TODAS LAS PRUEBAS SUPERADAS CON ÉXITO <<<${NC}"
+([[ "$expected" == "$resultado" ]] && echo "Test passed: Resultado esperado coincide con el resultado obtenido.") || echo "Error: Resultado esperado no coincide con el resultado obtenido."
