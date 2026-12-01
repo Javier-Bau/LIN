@@ -151,7 +151,7 @@ static void my_wq_function(struct work_struct *work)
     req = buzzer_request;
 
 	if (req == REQUEST_CONFIG) {
-        spin_lock_irqrestore(&lock, flags);
+        spin_unlock_irqrestore(&lock, flags);
 		return;
 	}
 
@@ -323,12 +323,19 @@ ssize_t prodcons_read(struct file *filp, char __user *buf, size_t len, loff_t *o
 {
     char temp[256];
     int nr_bytes;
+    int current_beat;
+    unsigned long flags;
     int res_snprintf;
+
+    //spinlock para el beat
+    spin_lock_irqsave(&lock, flags);
+    current_beat = beat;
+    spin_unlock_irqrestore(&lock, flags);
 
     if (*off > 0)
         return 0;
 
-    res_snprintf = snprintf(temp, sizeof(temp), "beat=%i\n", beat);
+    res_snprintf = snprintf(temp, sizeof(temp), "beat=%i\n", current_beat);
     if (res_snprintf < 0)
         return -EINVAL;
 
@@ -355,33 +362,81 @@ static void fire_timer(struct timer_list *timer)
 
 int modulo_buzzer_init(void)
 {
-    printk(KERN_INFO "Modulo buzzer cargado\n");
+    int err;
+    // reservo memoria para la melodia
+    melody = vmalloc(PAGE_SIZE);
+    if (!melody) return -ENOMEM;
 
-	/* Request utilization of PWM0 device */
-	pwm_device = pwm_request(0, PWM_DEVICE_NAME);
+    melody[0].freq = 0;
+    melody[0].len = 0;
 
-	if (IS_ERR(pwm_device))
-		return PTR_ERR(pwm_device);
+    //inicializo el spinlock y dem as recursos
+    spin_lock_init(&lock);
+    INIT_WORK(&my_work, my_wq_function);
+    timer_setup(&my_timer, fire_timer, 0);
 
-	/* Initialize work structure (with function) */
-	INIT_WORK(&my_work, my_wq_function);
-
-	/* Enqueue work */
-	schedule_work(&my_work);
-
-    // Comprobamos si falla al crear dev
-    if(misc_register(&buzzer_misc)){
-        printk(KERN_ERR "[buzzer]Error al crear /dev/buzzer\n");
-        return -ENOMEM;
+    //pwm
+    pwm_device = pwm_request(0, PWM_DEVICE_NAME);
+    if (IS_ERR(pwm_device)) {
+        err = PTR_ERR(pwm_device);
+        goto error_melody;
     }
 
+    //pulsador
+    if ((err = gpio_request_one(GPIO_BUTTON, GPIOF_IN, "button")))
+        goto error_pwm;
+    gpio_button_irqn = gpio_to_irq(GPIO_BUTTON);
+    if (gpio_button_irqn < 0) {
+        err = gpio_button_irqn;
+        goto error_gpio;
+    }
+
+    // /dev/buzzer
+    if ((err = misc_register(&buzzer_misc)))
+        goto error_gpio;
+
+    //registrar interrupcion 
+    if ((err = request_irq(gpio_button_irqn, gpio_irq_handler, IRQF_TRIGGER_RISING, "buzzer", NULL))) goto error_misc;
+    printk(KERN_INFO "Modulo buzzer cargado\n");
     return 0;
+//hago labels para todos lo posibles errores ya que hay que hacer free de todos
+error_misc:
+    misc_deregister(&buzzer_misc);
+error_gpio:
+    gpio_free(GPIO_BUTTON);
+error_pwm:
+    pwm_free(pwm_device);
+error_melody:
+    vfree(melody);
+
+    return err;
 }
 
 void modulo_buzzer_clean(void)
 {
-	flush_work(&my_work);
+    unsigned long flags;
+
     misc_deregister(&buzzer_misc);
+    //quito las interrupciones
+    free_irq(gpio_button_irqn, NULL);
+    //impedir nuevas planificaciones desde timer
+    spin_lock_irqrestore(&lock, flags);
+    
+    buzzer_request = REQUEST_CONFIG;
+
+    spin_unlock_irqrestore(&lock, flags);
+    //cancelar work pendiente
+    cancel_work_sync(&my_work);
+    //elimino el timer
+    del_timer_sync(&my_timer);
+    //libero pwm
+    pwm_disable(pwm_device);
+    pwm_free(pwm_device);
+    //libero gpio
+    gpio_free(GPIO_BUTTON);
+    //libero la memoria de la melodia
+    vfree(melody);
+
     printk(KERN_INFO "Modulo buzzer descargado.\n");
 }
 
