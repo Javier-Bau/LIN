@@ -9,6 +9,12 @@
 #include <linux/timer.h>
 #include <linux/interrupt.h>
 #include <linux/gpio.h>
+#include <linux/vmalloc.h>
+#include <linux/uaccess.h>
+#include <linux/spinlock.h>
+#include <linux/mm.h>
+#include <linux/gpio/consumer.h>
+#include <linux/fs.h>
 
 MODULE_LICENSE("GPL");
 
@@ -16,31 +22,30 @@ MODULE_LICENSE("GPL");
 #define PWM_DEVICE_NAME "pwmchip0"
 #define BUFFER_LENGTH 256
 #define MANUAL_DEBOUNCE
+#define GPIO_BUTTON 22
+struct music_step {
+    unsigned int freq : 24;
+    unsigned int len : 8;
+};
 
-/** Estructuras de música */
+static spinlock_t lock; /* Cerrojo para proteger actualización/consulta de variables buzzer_state y buzzer_request */
+static struct music_step* next_note=NULL; /* Puntero a la siguiente nota de la melodía actual  (solo alterado por tarea diferida) */
 typedef enum {
     BUZZER_STOPPED, /* Buzzer no reproduce nada (la melodía terminó o no ha comenzado) */
     BUZZER_PAUSED,	/* Reproducción pausada por el usuario */
     BUZZER_PLAYING	/* Buzzer reproduce actualmente la melodía */
 } buzzer_state_t;
-
-/* Structure to represent a note or rest in a melodic line  */
-struct music_step
-{
-	unsigned int freq : 24; /* Frequency in centihertz */
-	unsigned int len : 8;	/* Duration of the note */
-};
-
 typedef enum {
     REQUEST_START,		/* Usuario pulsó SW1 durante estado BUZZER_STOPPED */
     REQUEST_RESUME,		/* Usuario pulsó SW1 durante estado BUZZER_PAUSED */
     REQUEST_PAUSE,		/* Usuario pulsó SW1 durante estado BUZZER_PLAYING */
     REQUEST_CONFIG,		/* Usuario está configurando actualmente una nueva melodía vía /dev/buzzer  */
-    REQUEST_NONE	    /* Indicador de petición ya gestionada (a establecer por tarea diferida) */
+    REQUEST_NONE			/* Indicador de petición ya gestionada (a establecer por tarea diferida) */
 } buzzer_request_t;
 
 /** Variables globales */
 int beat = 150; // Valor por defecto del beat
+static struct music_step *melody = NULL;// Almacenamiento de la melodía
 static buzzer_state_t buzzer_state=BUZZER_STOPPED; /* Estado actual de la reproducción */
 static buzzer_request_t buzzer_request=REQUEST_NONE;
 
@@ -49,6 +54,14 @@ struct pwm_state pwm_state;
 
 /* Work descriptor */
 struct work_struct my_work;
+static bool melody_reloaded = false;
+
+/* Temporizador*/
+struct timer_list my_timer;
+
+/*Pulsador SW1 GPIODInterrupt*/
+struct gpio_desc *desc_button = NULL;
+static int gpio_button_irqn = -1;
 
 ssize_t prodcons_write(struct file *filp, const char __user *buf, size_t len, loff_t *off);
 ssize_t prodcons_read(struct file *filp, char __user *buf, size_t len, loff_t *off);
@@ -125,35 +138,123 @@ static inline int calculate_delay_ms(unsigned int note_len, unsigned int qnote_r
 /** MODULO WQ */
 static void my_wq_function(struct work_struct *work)
 {
-    unsigned long flags;
-	buzzer_request_t req;
-	struct music_step step;
-	unsigned int delay_ms;
+    unsigned long flags; //flags 
+	buzzer_request_t req; //request
+	struct music_step step; //almacena la nota
+	unsigned int delay_ms;  
+    unsigned int current_beat; //almacena el beat
+    unsigned long ticks, now; //almacena la nota en jiffies y el valor de jiffies
+    static unsigned long remaining = 0; //lo que queda de nota, por si se pause en mitad de una reproduccion de una nota
 
-	if (buzzer_request == REQUEST_CONFIG) {
+    spin_lock_irqsave(&lock, flags);
+
+    req = buzzer_request;
+
+	if (req == REQUEST_CONFIG) {
+        spin_lock_irqrestore(&lock, flags);
 		return;
 	}
 
-	if (buzzer_request == REQUEST_START) {
+	if (req == REQUEST_START) {
 		buzzer_state = BUZZER_PLAYING;
-		buzzer_request = REQUEST_NONE;
 		melody_reloaded = false;
 		next_note = melody;
-	} else if (buzzer_request == REQUEST_RESUME) {
+	} else if (req == REQUEST_RESUME) {
 		buzzer_state = BUZZER_PLAYING;
-		buzzer_request = REQUEST_NONE;
-	} else if (buzzer_request == REQUEST_PAUSE) {
+        //si cambia la melodia mientras esta en pausa
+        if (melody_reloaded) {
+            next_note = melody;
+            melody_reloaded = false;
+        }
+	} else if (req == REQUEST_PAUSE) {
 		buzzer_state = BUZZER_PAUSED;
-		buzzer_request = REQUEST_NONE;
-		pwm_disable(pwm_device);
-		return;
 	}
+
+    buzzer_request = REQUEST_NONE;
+
+      if (req == REQUEST_PAUSE) {
+        spin_unlock_irqrestore(&lock, flags);
+        expires = my_timer.expires;
+        now = jiffies;
+        remaining = 0;
+        if (del_timer_sync(&my_timer)) {
+            if (time_after(expires, now)) {
+                remaining = expires - now;
+
+                //Recuperar la nota interrumpida 
+                next_note--;
+            }
+        }
+        pwm_disable(pwm_device);
+        return;
+    }
+
+    // si no estamos reproduciendo - terminar 
+    if (buzzer_state != BUZZER_PLAYING) {
+        spin_unlock_irqrestore(&lock, flags);
+        return;
+    }
+
+    //evitar avanzar si hay una nota activa 
+    if (req == REQUEST_NONE && timer_pending(&my_timer)) {
+        spin_unlock_irqrestore(&lock, flags);
+        return;
+    }
+
+    // comprobar si ha terminado la melodía 
+    if (is_end_marker(next_note)) {
+        buzzer_state = BUZZER_STOPPED;
+        spin_unlock_irqrestore(&lock, flags);
+        pwm_disable(pwm_device);
+        return;
+    }
+
+    // obtener la siguiente nota 
+    step = *next_note;
+    next_note++;
+    current_beat = beat;
+    spin_unlock_irqrestore(&lock, flags);
+
+    // configurar pwm codigo de testbuzzer
+    pwm_init_state(pwm_device, &pwm_state);
+    pwm_state.period = freq_to_period_ns(step.freq);
+    pwm_disable(pwm_device);
+    if (pwm_state.period > 0) {
+
+        pwm_set_relative_duty_cycle(&pwm_state, 70, 100);
+        pwm_state.enabled = true;
+
+        if (pwm_apply_state(pwm_device, &pwm_state)) {
+            spin_lock_irqsave(&lock, flags);
+            buzzer_state = BUZZER_STOPPED;
+
+            if (buzzer_request != REQUEST_CONFIG)
+                buzzer_request = REQUEST_NONE;
+
+            spin_unlock_irqrestore(&lock, flags);
+            remaining = 0;
+            return;
+        }
+    }
+
+    // calcular duracion de la nota 
+    if (remaining > 0) {
+        ticks = remaining;
+        remaining = 0;
+    } else {
+        delay_ms = calculate_delay_ms(step.len, current_beat);
+        ticks = msecs_to_jiffies(delay_ms);
+    }
+
+    // programar el temporizador 
+    mod_timer(&my_timer, jiffies + max(1UL, ticks));
 }
 
 /** MODULO IRQ */
 /* Interrupt handler for button **/
 static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
 {
+    unsigned long flags;
 #ifdef MANUAL_DEBOUNCE
   static unsigned long last_interrupt = 0;
   unsigned long diff = jiffies - last_interrupt;
@@ -162,8 +263,26 @@ static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
 
   last_interrupt = jiffies;
 #endif
-
   // TODO COnfiguración de la música. Pasar a paused?
+    spin_lock_irqsave(&lock, flags);
+    //si existe una peticion no la sobreescribimos por eso == a none
+    if (buzzer_request == REQUEST_NONE) {
+        //en funcion del estado es una request u otra request
+        switch (buzzer_state) {
+        case BUZZER_STOPPED:
+            buzzer_request = REQUEST_START;
+            break;
+        case BUZZER_PAUSED:
+            buzzer_request = REQUEST_RESUME;
+            break;
+        case BUZZER_PLAYING:
+            buzzer_request = REQUEST_PAUSE;
+            break;
+        }
+        schedule_work(&my_work);
+    }
+
+    spin_unlock_irqrestore(&lock, flags);
   return IRQ_HANDLED;
 }
 
@@ -219,6 +338,19 @@ ssize_t prodcons_read(struct file *filp, char __user *buf, size_t len, loff_t *o
 
     *off += nr_bytes;
     return nr_bytes;
+}
+
+/* timer sacado de example_timer*/
+static void fire_timer(struct timer_list *timer)
+{
+    unsigned long flags;
+    spin_lock_irqsave(&lock, flags);
+    //si esta sonando y no hay otra tarea planifica la tarea 
+    if (buzzer_state == BUZZER_PLAYING && buzzer_request == REQUEST_NONE) {
+        schedule_work(&my_work);
+    }
+
+    spin_unlock_irqrestore(&lock, flags);
 }
 
 int modulo_buzzer_init(void)
