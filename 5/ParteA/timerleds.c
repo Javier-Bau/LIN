@@ -34,7 +34,7 @@ static DEFINE_SPINLOCK(lock);
 static inline int set_pi_leds(unsigned int mask) {
   int i;
   for (i = 0; i < NR_GPIO_LEDS; i++)
-    gpiod_set_value(gpio_descriptors[i], (mask >> i) & 0x1 );
+    gpiod_set_value(gpio_descriptors[i], (mask >> (NR_GPIO_LEDS-i-1)) & 0x1 );
   return 0;
 }
 
@@ -43,12 +43,11 @@ static void fire_timer(struct timer_list *timer)
 {
   unsigned long flags;
 
-  pr_info(" Timer fire");
   set_pi_leds(cur_count);
   cur_count = (cur_count + 1) % 8;
 
   spin_lock_irqsave(&lock, flags);
-  if (!paused) mod_timer(timer, jiffies + timer_period_ms * HZ / 1000);
+  if (!paused) mod_timer(timer, jiffies + timer_period_ms * HZ / 1000); // Si no está pausado, actualizamos el timer timer_period_ms después
   spin_unlock_irqrestore(&lock, flags);
 }
 
@@ -66,12 +65,11 @@ static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
   last_interrupt = jiffies;
 #endif
 
-  pr_info("Handler");
   timer = (struct timer_list *)dev_id;
 
   spin_lock_irqsave(&lock, flags);
-  if ((paused = !paused) == 1) del_timer(timer);
-  else mod_timer(timer, jiffies + timer_period_ms * HZ / 1000);
+  if ((paused = !paused) == 1) del_timer(timer); // Si no está pausado, lo pausamos y borramos el timer.
+  else mod_timer(timer, jiffies + timer_period_ms * HZ / 1000); // Si está pausado, lo resumimos y actualizamos el timer
   spin_unlock_irqrestore(&lock, flags);
 
   return IRQ_HANDLED;
@@ -84,6 +82,9 @@ static int __init gpioint_init(void)
   int err = 0;
   char gpio_str[10];
   unsigned char gpio_out_ok = 0;
+  int timer_ok = 0; // Para controlar si se ha inicializado el timer correctamente
+
+  if(timer_period_ms <= 0) return -EINVAL; // Detectamos si es un timer inválido
 
   for (i = 0; i < NR_GPIO_LEDS; i++) {
     /* Build string ID */
@@ -97,6 +98,7 @@ static int __init gpioint_init(void)
     /* Transforming into descriptor **/
     if (!(gpio_descriptors[i] = gpio_to_desc(led_gpio[i]))) {
       pr_err("GPIO[%d] %d is not valid\n", i, led_gpio[i]);
+      gpio_free(led_gpio[i]);
       err = -EINVAL;
       goto err_handle;
     }
@@ -114,6 +116,7 @@ static int __init gpioint_init(void)
   /* Configure Button */
   if (!(desc_button = gpio_to_desc(GPIO_BUTTON))) {
     pr_err("GPIO %d is not valid\n", GPIO_BUTTON);
+    gpio_free(GPIO_BUTTON);
     err = -EINVAL;
     goto err_handle;
   }
@@ -140,16 +143,17 @@ static int __init gpioint_init(void)
   my_timer.expires = jiffies + timer_period_ms*HZ/1000; 
   /* Activate the timer for the first time */
   add_timer(&my_timer);
+  timer_ok = 1;
 
   //Get the IRQ number for our GPIO
   gpio_button_irqn = gpiod_to_irq(desc_button);
   pr_info("IRQ Number = %d\n", gpio_button_irqn);
 
-  if (request_irq(gpio_button_irqn,             // IRQ number
-                  gpio_irq_handler,             // IRQ handler
-                  IRQF_TRIGGER_RISING,          // Handler will be called in raising edge
-                  "button_leds",                // used to identify the device name using this IRQ
-                  &my_timer)) {                      // device id for shared IRQ
+  if ((err = request_irq(gpio_button_irqn,          // IRQ number
+                  gpio_irq_handler,                 // IRQ handler
+                  IRQF_TRIGGER_RISING,              // Handler will be called in raising edge
+                  "button_leds",                    // used to identify the device name using this IRQ
+                  &my_timer))) {                    // device id for shared IRQ
     pr_err("my_device: cannot register IRQ ");
     goto err_handle;
   }
@@ -158,12 +162,13 @@ static int __init gpioint_init(void)
   return 0;
 err_handle:
   
-  del_timer_sync(&my_timer);
+  if(timer_ok) del_timer_sync(&my_timer);
+
   for (j = 0; j < i; j++)
-    gpiod_put(gpio_descriptors[j]);
+    gpio_free(led_gpio[j]);
 
   if (gpio_out_ok)
-    gpiod_put(desc_button);
+    gpio_free(GPIO_BUTTON);
 
   return err;
 }
@@ -176,9 +181,9 @@ static void __exit gpioint_exit(void) {
   set_pi_leds(ALL_LEDS_OFF);
   
   for (i = 0; i < NR_GPIO_LEDS; i++)
-    gpiod_put(gpio_descriptors[i]);
+    gpio_free(led_gpio[i]);
 
-  gpiod_put(desc_button);
+  gpio_free(GPIO_BUTTON);
 }
 
 module_init(gpioint_init);

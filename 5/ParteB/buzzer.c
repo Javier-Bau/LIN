@@ -13,7 +13,6 @@
 #include <linux/uaccess.h>
 #include <linux/spinlock.h>
 #include <linux/mm.h>
-#include <linux/gpio/consumer.h>
 #include <linux/fs.h>
 
 MODULE_LICENSE("GPL");
@@ -23,6 +22,8 @@ MODULE_LICENSE("GPL");
 #define BUFFER_LENGTH 256
 #define MANUAL_DEBOUNCE
 #define GPIO_BUTTON 22
+#define MAX_NOTES (PAGE_SIZE / sizeof(struct music_step))
+
 struct music_step {
     unsigned int freq : 24;
     unsigned int len : 8;
@@ -65,8 +66,6 @@ static int gpio_button_irqn = -1;
 
 ssize_t prodcons_write(struct file *filp, const char __user *buf, size_t len, loff_t *off);
 ssize_t prodcons_read(struct file *filp, char __user *buf, size_t len, loff_t *off);
-int prodcons_open(struct inode *inode, struct file *file);
-int prodcons_release(struct inode *inode, struct file *file);
 int modulo_buzzer_init(void);
 void modulo_buzzer_clean(void);
 
@@ -143,7 +142,7 @@ static void my_wq_function(struct work_struct *work)
 	struct music_step step; //almacena la nota
 	unsigned int delay_ms;  
     unsigned int current_beat; //almacena el beat
-    unsigned long ticks, now; //almacena la nota en jiffies y el valor de jiffies
+    unsigned long expires, ticks, now; //almacena la nota en jiffies y el valor de jiffies
     static unsigned long remaining = 0; //lo que queda de nota, por si se pause en mitad de una reproduccion de una nota
 
     spin_lock_irqsave(&lock, flags);
@@ -172,7 +171,7 @@ static void my_wq_function(struct work_struct *work)
 
     buzzer_request = REQUEST_NONE;
 
-      if (req == REQUEST_PAUSE) {
+    if (req == REQUEST_PAUSE) {
         spin_unlock_irqrestore(&lock, flags);
         expires = my_timer.expires;
         now = jiffies;
@@ -263,7 +262,6 @@ static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
 
   last_interrupt = jiffies;
 #endif
-  // TODO COnfiguración de la música. Pasar a paused?
     spin_lock_irqsave(&lock, flags);
     //si existe una peticion no la sobreescribimos por eso == a none
     if (buzzer_request == REQUEST_NONE) {
@@ -286,13 +284,47 @@ static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
   return IRQ_HANDLED;
 }
 
+int parse_melody(const int off, char *melody_str){
+    char* raw = skip_spaces(melody_str+off);
+    char* curr_str;
+    int count = 0;
+    int freq, len;
+    char extra;
+    struct music_step* curr_note = melody;
+
+    while((curr_str = strsep(&raw, ",")) != NULL) {
+        if(count >= MAX_NOTES - 1) return -ENOSPC;
+
+        if(sscanf(curr_str, "%i:%i %c", &freq, &len, &extra) != 2){
+            pr_err("Invalid note format: %s\n", curr_str);
+            return -EINVAL;
+        }
+        
+        if(freq < 0 || freq > 0xFFFFFF || len <= 0 || len > 0xFF)
+            return -EINVAL;
+
+        curr_note->freq = freq;
+        curr_note->len = len;
+        curr_note++;
+
+        count++;
+    }
+
+    if(count == 0) return -EINVAL;
+    curr_note->freq = 0;
+    curr_note->len = 0;
+    return 0;
+
+}
 
 ssize_t prodcons_write(struct file *filp, const char __user *buf, size_t len, loff_t *off)
 {
     char* kbuf;               // Buffer en kernel space
-    int num;                  // Entero deonde guardaremos el número a procesar
-    size_t copy_len;          // Para controlar la copia de datos de buf a kbuf
+    int num, err;             // Entero deonde guardaremos el número a procesar y err
+    unsigned long flags;
     
+    if((*off) > 0) return len;
+
     kbuf = vmalloc(len + 1);
     if (!kbuf)
         return -ENOMEM;
@@ -304,18 +336,38 @@ ssize_t prodcons_write(struct file *filp, const char __user *buf, size_t len, lo
     }
     kbuf[len] = '\0';
 
-    if (copy_from_user(kbuf, buf, copy_len)) {
-      return -EFAULT; 
-    }
-
     if(sscanf(kbuf, "beat %i", &num) == 1) {
+        if(num < 1) {
+            vfree(kbuf);
+            return -EINVAL;
+        }
+        spin_lock_irqsave(&lock, flags);
         beat = num;
+        spin_unlock_irqrestore(&lock, flags);
     } else if (strncmp(kbuf, "music ", 6) == 0) {
-        
+        // Procesar la música
+        spin_lock_irqsave(&lock, flags);
+        if(buzzer_state == BUZZER_PLAYING) {
+            spin_unlock_irqrestore(&lock, flags);
+            vfree(kbuf);
+            return -EBUSY;
+        }
+
+        if((err = parse_melody(6, kbuf) < 0)) {
+            spin_unlock_irqrestore(&lock, flags);
+            vfree(kbuf);
+            return err;
+        } else {
+            melody_reloaded = true;
+        }
+        next_note = melody;
+        spin_unlock_irqrestore(&lock, flags);
     } else {
+        vfree(kbuf);
         return -EINVAL;
     }
 
+    vfree(kbuf);
     return len;
 }
 
@@ -420,7 +472,7 @@ void modulo_buzzer_clean(void)
     //quito las interrupciones
     free_irq(gpio_button_irqn, NULL);
     //impedir nuevas planificaciones desde timer
-    spin_lock_irqrestore(&lock, flags);
+    spin_lock_irqsave(&lock, flags);
     
     buzzer_request = REQUEST_CONFIG;
 
