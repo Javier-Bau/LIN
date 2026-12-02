@@ -152,9 +152,7 @@ static void my_wq_function(struct work_struct *work)
 	if (req == REQUEST_CONFIG) {
         spin_unlock_irqrestore(&lock, flags);
 		return;
-	}
-
-	if (req == REQUEST_START) {
+	} else if (req == REQUEST_START) {
 		buzzer_state = BUZZER_PLAYING;
 		melody_reloaded = false;
 		next_note = melody;
@@ -164,6 +162,7 @@ static void my_wq_function(struct work_struct *work)
         if (melody_reloaded) {
             next_note = melody;
             melody_reloaded = false;
+            remaining = 0;
         }
 	} else if (req == REQUEST_PAUSE) {
 		buzzer_state = BUZZER_PAUSED;
@@ -171,7 +170,7 @@ static void my_wq_function(struct work_struct *work)
 
     buzzer_request = REQUEST_NONE;
 
-    if (req == REQUEST_PAUSE) {
+    if (buzzer_state == BUZZER_PAUSED) {
         spin_unlock_irqrestore(&lock, flags);
         expires = my_timer.expires;
         now = jiffies;
@@ -217,7 +216,7 @@ static void my_wq_function(struct work_struct *work)
     // configurar pwm codigo de testbuzzer
     pwm_init_state(pwm_device, &pwm_state);
     pwm_state.period = freq_to_period_ns(step.freq);
-    pwm_disable(pwm_device);
+    pwm_disable(pwm_device); // Para los silencios.
     if (pwm_state.period > 0) {
 
         pwm_set_relative_duty_cycle(&pwm_state, 70, 100);
@@ -226,10 +225,6 @@ static void my_wq_function(struct work_struct *work)
         if (pwm_apply_state(pwm_device, &pwm_state)) {
             spin_lock_irqsave(&lock, flags);
             buzzer_state = BUZZER_STOPPED;
-
-            if (buzzer_request != REQUEST_CONFIG)
-                buzzer_request = REQUEST_NONE;
-
             spin_unlock_irqrestore(&lock, flags);
             remaining = 0;
             return;
@@ -331,43 +326,41 @@ ssize_t prodcons_write(struct file *filp, const char __user *buf, size_t len, lo
 
     /* 2. Copiar desde espacio de usuario y cerrar la cadena */
     if (copy_from_user(kbuf, buf, len)) {
-        vfree(kbuf);
-        return -EFAULT;
+        err = -EFAULT;
+        goto err_kbuf;
     }
     kbuf[len] = '\0';
 
     if(sscanf(kbuf, "beat %i", &num) == 1) {
         if(num < 1) {
-            vfree(kbuf);
-            return -EINVAL;
+            err = -EINVAL;
+            goto err_kbuf;
         }
         spin_lock_irqsave(&lock, flags);
         beat = num;
         spin_unlock_irqrestore(&lock, flags);
     } else if (strncmp(kbuf, "music ", 6) == 0) {
+        struct music_step* tmp_melody, *aux;
         // Procesar la música
         spin_lock_irqsave(&lock, flags);
 
         if(buzzer_state == BUZZER_PLAYING || buzzer_request != REQUEST_NONE) {
             spin_unlock_irqrestore(&lock, flags);
-            vfree(kbuf);
-            return -EBUSY;
+            err = -EBUSY;
+            goto err_kbuf;
         } else {
             buzzer_request = REQUEST_CONFIG;
             spin_unlock_irqrestore(&lock, flags);
         }
-        struct music_step* tmp_melody, *aux;
+
         tmp_melody = vmalloc(PAGE_SIZE);
         if (!tmp_melody){
-            vfree(kbuf);
-            return -ENOMEM;
+            err = -ENOMEM;
+            goto err_config;
         }
 
-
         if((err = parse_melody(6, kbuf, tmp_melody)) < 0) {
-            vfree(tmp_melody);
-            vfree(kbuf);
-            return err;
+            goto err_tmp;
         } else {
             spin_lock_irqsave(&lock, flags);
             aux = melody;
@@ -379,12 +372,21 @@ ssize_t prodcons_write(struct file *filp, const char __user *buf, size_t len, lo
             vfree(aux);
         }
     } else {
-        vfree(kbuf);
-        return -EINVAL;
+        err = -EINVAL;
+        goto err_kbuf;
     }
-
     vfree(kbuf);
     return len;
+
+err_tmp:
+    vfree(tmp_melody);
+err_config:
+    spin_lock_irqsave(&lock, flags);
+    buzzer_request = REQUEST_NONE;
+    spin_unlock_irqrestore(&lock, flags);
+err_kbuf:
+    vfree(kbuf);
+    return err;
 }
 
 ssize_t prodcons_read(struct file *filp, char __user *buf, size_t len, loff_t *off)
