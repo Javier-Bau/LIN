@@ -284,13 +284,13 @@ static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
   return IRQ_HANDLED;
 }
 
-int parse_melody(const int off, char *melody_str){
+int parse_melody(const int off, char *melody_str, struct music_step* tmp_melody){
     char* raw = skip_spaces(melody_str+off);
     char* curr_str;
     int count = 0;
     int freq, len;
     char extra;
-    struct music_step* curr_note = melody;
+    struct music_step* curr_note = tmp_melody;
 
     while((curr_str = strsep(&raw, ",")) != NULL) {
         if(count >= MAX_NOTES - 1) return -ENOSPC;
@@ -347,21 +347,37 @@ ssize_t prodcons_write(struct file *filp, const char __user *buf, size_t len, lo
     } else if (strncmp(kbuf, "music ", 6) == 0) {
         // Procesar la música
         spin_lock_irqsave(&lock, flags);
-        if(buzzer_state == BUZZER_PLAYING) {
+
+        if(buzzer_state == BUZZER_PLAYING || buzzer_request != REQUEST_NONE) {
             spin_unlock_irqrestore(&lock, flags);
             vfree(kbuf);
             return -EBUSY;
+        } else {
+            buzzer_request = REQUEST_CONFIG;
+            spin_unlock_irqrestore(&lock, flags);
+        }
+        struct music_step* tmp_melody, *aux;
+        tmp_melody = vmalloc(PAGE_SIZE);
+        if (!tmp_melody){
+            vfree(kbuf);
+            return -ENOMEM;
         }
 
-        if((err = parse_melody(6, kbuf) < 0)) {
-            spin_unlock_irqrestore(&lock, flags);
+
+        if((err = parse_melody(6, kbuf, tmp_melody)) < 0) {
+            vfree(tmp_melody);
             vfree(kbuf);
             return err;
         } else {
+            spin_lock_irqsave(&lock, flags);
+            aux = melody;
+            melody = tmp_melody;
             melody_reloaded = true;
+            next_note = melody;
+            buzzer_request = REQUEST_NONE;
+            spin_unlock_irqrestore(&lock, flags);
+            vfree(aux);
         }
-        next_note = melody;
-        spin_unlock_irqrestore(&lock, flags);
     } else {
         vfree(kbuf);
         return -EINVAL;
