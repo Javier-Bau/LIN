@@ -317,6 +317,7 @@ ssize_t prodcons_write(struct file *filp, const char __user *buf, size_t len, lo
     char* kbuf;               // Buffer en kernel space
     int num, err;             // Entero deonde guardaremos el número a procesar y err
     unsigned long flags;
+    struct music_step* tmp_melody = NULL, *aux = NULL;
     
     if((*off) > 0) return len;
 
@@ -340,7 +341,6 @@ ssize_t prodcons_write(struct file *filp, const char __user *buf, size_t len, lo
         beat = num;
         spin_unlock_irqrestore(&lock, flags);
     } else if (strncmp(kbuf, "music ", 6) == 0) {
-        struct music_step* tmp_melody, *aux;
         // Procesar la música
         spin_lock_irqsave(&lock, flags);
 
