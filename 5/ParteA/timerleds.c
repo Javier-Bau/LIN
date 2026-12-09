@@ -1,7 +1,5 @@
 #include <linux/module.h>
-#include <asm-generic/errno.h>
 #include <linux/gpio.h>
-#include <linux/moduleparam.h>
 #include <linux/interrupt.h>
 #include <linux/jiffies.h>
 #include <linux/timer.h>
@@ -51,6 +49,21 @@ static void fire_timer(struct timer_list *timer)
   spin_unlock_irqrestore(&lock, flags);
 }
 
+static void my_wq_function(struct work_struct *work)
+{
+    unsigned long flags;
+    int is_paused;
+
+    spin_lock_irqsave(&lock, flags);
+    is_paused = paused;
+    spin_unlock_irqrestore(&lock, flags);
+
+    if (is_paused)
+        del_timer_sync(&my_timer); /* Seguro fuera del spinlock y en contexto de proceso */
+    else
+        mod_timer(&my_timer, jiffies + timer_period_ms * HZ / 1000);
+}
+
 /* Interrupt handler for button **/
 static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
 {
@@ -68,9 +81,9 @@ static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
   timer = (struct timer_list *)dev_id;
 
   spin_lock_irqsave(&lock, flags);
-  if ((paused = !paused) == 1) del_timer(timer); // Si no está pausado, lo pausamos y borramos el timer.
-  else mod_timer(timer, jiffies + timer_period_ms * HZ / 1000); // Si está pausado, lo resumimos y actualizamos el timer
+  paused = !paused;
   spin_unlock_irqrestore(&lock, flags);
+  schedule_work(&my_work);
 
   return IRQ_HANDLED;
 }

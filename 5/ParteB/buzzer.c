@@ -4,15 +4,12 @@
 #include <linux/miscdevice.h>
 #include <linux/pwm.h>
 #include <linux/workqueue.h>
-#include <linux/delay.h>
-#include <linux/jiffies.h>
 #include <linux/timer.h>
 #include <linux/interrupt.h>
 #include <linux/gpio.h>
 #include <linux/vmalloc.h>
 #include <linux/uaccess.h>
 #include <linux/spinlock.h>
-#include <linux/mm.h>
 #include <linux/fs.h>
 
 MODULE_LICENSE("GPL");
@@ -61,7 +58,7 @@ static bool melody_reloaded = false;
 struct timer_list my_timer;
 
 /*Pulsador SW1 GPIODInterrupt*/
-struct gpio_desc *desc_button = NULL;
+static struct gpio_desc *desc_button = NULL;
 static int gpio_button_irqn = -1;
 
 ssize_t prodcons_write(struct file *filp, const char __user *buf, size_t len, loff_t *off);
@@ -208,7 +205,7 @@ static void my_wq_function(struct work_struct *work)
     }
 
     // obtener la siguiente nota 
-    step = *next_note;
+    step = *next_note; // El struct ocupa 32 bits < 64 bits (tamaño puntero)
     next_note++;
     current_beat = beat;
     spin_unlock_irqrestore(&lock, flags);
@@ -432,7 +429,7 @@ static void fire_timer(struct timer_list *timer)
 
 int modulo_buzzer_init(void)
 {
-    int err;
+    int err, gpio_out_ok = 1;
     // reservo memoria para la melodia
     melody = vmalloc(PAGE_SIZE);
     if (!melody) return -ENOMEM;
@@ -453,13 +450,29 @@ int modulo_buzzer_init(void)
     }
 
     //pulsador
-    if ((err = gpio_request_one(GPIO_BUTTON, GPIOF_IN, "button")))
+    if ((err = gpio_request(GPIO_BUTTON, "button"))) {
+        pr_err("ERROR: GPIO %d request\n", GPIO_BUTTON);
         goto error_pwm;
+    }
+
+    /* Configure Button */
+    if (!(desc_button = gpio_to_desc(GPIO_BUTTON))) {
+        pr_err("GPIO %d is not valid\n", GPIO_BUTTON);
+        gpio_free(GPIO_BUTTON);
+        err = -EINVAL;
+        goto error_pwm;
+    }
+
+    gpio_out_ok = 1;
+
     gpio_button_irqn = gpio_to_irq(GPIO_BUTTON);
     if (gpio_button_irqn < 0) {
         err = gpio_button_irqn;
         goto error_gpio;
     }
+
+    //configure the BUTTON GPIO as input
+    gpiod_direction_input(desc_button);
 
     // /dev/buzzer
     if ((err = misc_register(&buzzer_misc)))
@@ -473,7 +486,7 @@ int modulo_buzzer_init(void)
 error_misc:
     misc_deregister(&buzzer_misc);
 error_gpio:
-    gpio_free(GPIO_BUTTON);
+    if(gpio_out_ok) gpio_free(GPIO_BUTTON);
 error_pwm:
     pwm_free(pwm_device);
 error_melody:
